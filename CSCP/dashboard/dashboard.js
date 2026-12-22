@@ -18,6 +18,7 @@ import { renderTipsPage } from "./pages/tips.js";
 import { renderZoomPage } from "./pages/zoom.js";
 import { renderMonitoringPage } from "./pages/monitoring.js";
 import { renderProfilePage } from "./pages/profile.js";
+import { getUserId, syncLocalHistoryToSupabase } from "./data/practiceBank.js";
 
 const SUPABASE_URL = "https://qiphmdconfqukguhkicz.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_dMVjE0iV80805TY-JlbH_Q_A_R5oLLs";
@@ -181,7 +182,13 @@ async function initDashboard() {
     return;
   }
 
-  currentUserData = authResult;
+  currentUserData = { ...authResult, supabase: client };
+  window._cscpSupabase = client;
+
+  // Sinkronkan riwayat latihan lokal peserta ke Supabase agar langsung terlihat di Portal Admin
+  if (client) {
+    syncLocalHistoryToSupabase(client, getUserId(currentUserData)).catch(() => {});
+  }
 
   // Sembunyikan loading screen
   if (loadingScreen) {
