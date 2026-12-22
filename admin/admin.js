@@ -12,12 +12,16 @@ const SUPABASE_URL = "https://qiphmdconfqukguhkicz.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_dMVjE0iV80805TY-JlbH_Q_A_R5oLLs";
 const ADMIN_ACCESS_CODE = "140997";
 const SESSION_KEY = "cscp_admin_code";
+const AUTO_REFRESH_MS = 15000;
 
 let supabaseClient = null;
 let currentRoute = "overview";
+let autoRefreshTimer = null;
 
 const state = {
   loading: false,
+  isSyncing: false,
+  lastUpdated: null,
   needsSqlSetup: false,
   errorMessage: "",
   accounts: [],
@@ -95,15 +99,66 @@ function isUnlocked() {
   return getUnlockedCode() === ADMIN_ACCESS_CODE;
 }
 
+function startAutoRefresh() {
+  stopAutoRefresh();
+  autoRefreshTimer = window.setInterval(() => {
+    if (!isUnlocked() || document.hidden) return;
+    loadDashboardData({ silent: true });
+  }, AUTO_REFRESH_MS);
+}
+
+function stopAutoRefresh() {
+  if (autoRefreshTimer) {
+    window.clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+}
+
+function formatTimeOnly(dateObj) {
+  if (!dateObj) return "-";
+  return dateObj.toLocaleTimeString("id-ID", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
+}
+
+function updateLiveStatusUI() {
+  const pill = document.getElementById("adminLiveStatus");
+  const text = document.getElementById("adminLiveStatusText");
+  if (!pill || !text) return;
+  pill.classList.toggle("is-syncing", Boolean(state.isSyncing));
+  if (state.isSyncing) {
+    text.textContent = "Memperbarui data...";
+  } else if (state.lastUpdated) {
+    text.textContent = `Auto-update · ${formatTimeOnly(state.lastUpdated)}`;
+  } else {
+    text.textContent = "Auto-update aktif";
+  }
+}
+
+function canSafelyRerender() {
+  const modalBackdrop = document.getElementById("adminModalBackdrop");
+  if (modalBackdrop && !modalBackdrop.hidden) return false;
+  const active = document.activeElement;
+  if (active && active.closest && active.closest("#adminMainContent")) {
+    const tag = active.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return false;
+  }
+  return true;
+}
+
 function unlockAdmin(code) {
   sessionStorage.setItem(SESSION_KEY, code);
   document.getElementById("adminGateScreen").hidden = true;
   document.getElementById("adminAppShell").hidden = false;
   renderShell();
   loadDashboardData();
+  startAutoRefresh();
 }
 
 function lockAdmin() {
+  stopAutoRefresh();
   sessionStorage.removeItem(SESSION_KEY);
   document.getElementById("adminAppShell").hidden = true;
   document.getElementById("adminGateScreen").hidden = false;
@@ -114,17 +169,27 @@ function lockAdmin() {
   }
 }
 
-async function loadDashboardData() {
+async function loadDashboardData(options = {}) {
+  const silent = Boolean(options && options.silent);
+  if (state.isSyncing) return;
+
   const client = getSupabase();
   if (!client) {
-    state.errorMessage = "Klien Supabase gagal dimuat. Periksa koneksi internet Anda.";
-    renderActiveView();
+    if (!silent) {
+      state.errorMessage = "Klien Supabase gagal dimuat. Periksa koneksi internet Anda.";
+      renderActiveView();
+    }
     return;
   }
 
-  state.loading = true;
-  state.errorMessage = "";
-  renderActiveView();
+  state.isSyncing = true;
+  if (!silent) {
+    state.loading = true;
+    state.errorMessage = "";
+    renderActiveView();
+  } else {
+    updateLiveStatusUI();
+  }
 
   try {
     const { data, error } = await client.rpc("admin_get_dashboard_data", {
@@ -151,13 +216,27 @@ async function loadDashboardData() {
       }
       state.questions = Array.isArray(data.questions) ? data.questions : [];
       state.tryoutResults = Array.isArray(data.tryout_results) ? data.tryout_results : [];
+      state.errorMessage = "";
     }
+    state.lastUpdated = new Date();
   } catch (err) {
     console.error("Admin load error:", err);
-    state.errorMessage = err?.message || "Gagal memuat data administrator.";
+    const rawMsg = err?.message || "Gagal memuat data administrator.";
+    if (!silent) {
+      state.errorMessage = /failed to fetch/i.test(rawMsg)
+        ? "Gagal terhubung ke server Supabase (Failed to fetch). Pastikan proyek Supabase dalam status Active/tidak sedang paused dan koneksi internet stabil."
+        : rawMsg;
+    }
   } finally {
-    state.loading = false;
-    renderShell();
+    state.isSyncing = false;
+    if (!silent) {
+      state.loading = false;
+      renderShell();
+    } else if (canSafelyRerender()) {
+      renderShell();
+    } else {
+      updateLiveStatusUI();
+    }
   }
 }
 
@@ -279,6 +358,10 @@ function renderTopbar() {
       </div>
 
       <div class="topbar-right">
+        <span class="admin-live-status ${state.isSyncing ? "is-syncing" : ""}" id="adminLiveStatus" title="Data peserta dan progres diperbarui otomatis setiap 15 detik">
+          <span class="admin-live-dot"></span>
+          <span id="adminLiveStatusText">${state.isSyncing ? "Memperbarui data..." : (state.lastUpdated ? `Auto-update · ${formatTimeOnly(state.lastUpdated)}` : "Auto-update aktif")}</span>
+        </span>
         <button type="button" class="btn-admin-secondary" id="adminRefreshBtn">
           <span>↻ Muat Ulang</span>
         </button>
@@ -524,6 +607,53 @@ function getFilteredAccounts() {
   });
 }
 
+function getParticipantProgress(userId) {
+  const results = state.tryoutResults.filter((r) => r.user_id === userId);
+  const byPackage = new Map();
+
+  results.forEach((r) => {
+    const summary = r.result_summary && typeof r.result_summary === "object" ? r.result_summary : {};
+    const pkgKey = summary.package_id || r.title || "Mini Try Out";
+    const label = summary.package_code || r.title || pkgKey;
+    const score = r.total_score !== null && r.total_score !== undefined ? Number(r.total_score) : null;
+    const maxScore = summary.skor_maks !== undefined && summary.skor_maks !== null ? Number(summary.skor_maks) : null;
+    const passed = summary.status_pg ? String(summary.status_pg).toUpperCase().includes("LULUS") && !String(summary.status_pg).toUpperCase().includes("BELUM") : null;
+    const dateVal = r.submitted_at || r.started_at;
+
+    if (!byPackage.has(pkgKey)) {
+      byPackage.set(pkgKey, {
+        key: pkgKey,
+        code: label,
+        title: r.title || pkgKey,
+        panel: summary.panel || "",
+        attempts: 0,
+        bestScore: score,
+        latestScore: score,
+        maxScore,
+        passedAny: Boolean(passed),
+        latestAt: dateVal
+      });
+    }
+    const entry = byPackage.get(pkgKey);
+    entry.attempts += 1;
+    if (score !== null && (entry.bestScore === null || score > entry.bestScore)) {
+      entry.bestScore = score;
+    }
+    if (maxScore !== null) entry.maxScore = maxScore;
+    if (passed) entry.passedAny = true;
+    if (dateVal && (!entry.latestAt || new Date(dateVal) > new Date(entry.latestAt))) {
+      entry.latestAt = dateVal;
+      entry.latestScore = score;
+    }
+  });
+
+  return {
+    totalAttempts: results.length,
+    uniquePackages: byPackage.size,
+    packages: [...byPackage.values()].sort((a, b) => a.title.localeCompare(b.title))
+  };
+}
+
 function renderAccountsTab() {
   const filtered = getFilteredAccounts();
   const formations = [...new Set(state.accounts.map((a) => a.target_formation).filter(Boolean))];
@@ -570,6 +700,8 @@ function renderAccountsTab() {
               ${filtered.map((acc, idx) => {
                 const waUrl = formatWaLink(acc.phone);
                 const isVirtualEmail = String(acc.email || "").endsWith("@peserta.cscp.id");
+                const prog = getParticipantProgress(acc.id);
+                const bestScoreText = acc.best_score !== null && acc.best_score !== undefined ? `(Terbaik: ${acc.best_score})` : "";
                 return `
                   <tr>
                     <td>${idx + 1}</td>
@@ -587,15 +719,20 @@ function renderAccountsTab() {
                     </td>
                     <td><span class="admin-pill pill-blue">${escapeHtml(acc.target_formation || "Belum dipilih")}</span></td>
                     <td>
-                      <span class="admin-cell-primary">Try Out: ${acc.tryout_count || 0}x ${acc.best_score !== null && acc.best_score !== undefined ? `(Terbaik: ${acc.best_score})` : ""}</span>
-                      <span class="admin-cell-sub">Berkas selesai: ${acc.checklist_done_count || 0}</span>
+                      <span class="admin-cell-primary">${prog.uniquePackages > 0 ? `${prog.uniquePackages} paket · ${prog.totalAttempts}x coba ${bestScoreText}` : `Try Out: ${acc.tryout_count || 0}x ${bestScoreText}`}</span>
+                      ${prog.packages.length ? `
+                        <div class="admin-progress-pills">
+                          ${prog.packages.slice(0, 3).map((p) => `<span class="admin-pill ${p.passedAny ? "pill-green" : "pill-amber"}">${escapeHtml(p.code)}: ${p.bestScore ?? "-"}${p.maxScore ? `/${p.maxScore}` : ""}</span>`).join("")}
+                          ${prog.packages.length > 3 ? `<span class="admin-pill pill-slate">+${prog.packages.length - 3}</span>` : ""}
+                        </div>
+                      ` : `<span class="admin-cell-sub">Belum ada progres paket</span>`}
                     </td>
                     <td>
                       <span class="admin-cell-primary">${formatDate(acc.created_at, false)}</span>
                       <span class="admin-cell-sub">Login: ${formatDate(acc.last_sign_in_at, false)}</span>
                     </td>
                     <td>
-                      <button type="button" class="btn-admin-secondary admin-btn-sm" data-account-detail="${escapeHtml(acc.id)}">Detail</button>
+                      <button type="button" class="btn-admin-secondary admin-btn-sm" data-account-detail="${escapeHtml(acc.id)}">Cek Progres</button>
                     </td>
                   </tr>
                 `;
@@ -704,8 +841,32 @@ function getFilteredResults() {
   });
 }
 
+function formatDurationLabel(seconds) {
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s < 0) return "";
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m ${rem}s`;
+}
+
 function formatResultSummary(summary) {
   if (!summary || typeof summary !== "object") return "-";
+  const badges = [];
+  if (summary.benar !== undefined || summary.salah !== undefined) {
+    badges.push(`<span class="admin-pill pill-green" style="margin:2px;">✓ ${escapeHtml(summary.benar ?? 0)}</span>`);
+    badges.push(`<span class="admin-pill pill-slate" style="margin:2px;">✗ ${escapeHtml(summary.salah ?? 0)}</span>`);
+    if (summary.kosong !== undefined) {
+      badges.push(`<span class="admin-pill pill-slate" style="margin:2px;">○ ${escapeHtml(summary.kosong)}</span>`);
+    }
+    if (summary.durasi_detik !== undefined) {
+      badges.push(`<span class="admin-pill pill-blue" style="margin:2px;">⏱ ${escapeHtml(formatDurationLabel(summary.durasi_detik))}</span>`);
+    }
+    if (summary.status_pg) {
+      const isPass = String(summary.status_pg).toUpperCase().includes("LULUS") && !String(summary.status_pg).toUpperCase().includes("BELUM");
+      badges.push(`<span class="admin-pill ${isPass ? "pill-green" : "pill-amber"}" style="margin:2px;">${escapeHtml(summary.status_pg)}</span>`);
+    }
+    return badges.join(" ");
+  }
   const entries = Object.entries(summary);
   if (!entries.length) return "-";
   return entries.map(([k, v]) => `<span class="admin-pill pill-slate" style="margin:2px;">${escapeHtml(k)}: ${escapeHtml(v)}</span>`).join(" ");
@@ -775,6 +936,13 @@ function renderResultsTab() {
               <tbody>
                 ${filtered.map((res) => {
                   const st = statusLabels[res.status] || { text: res.status, cls: "pill-slate" };
+                  const summary = res.result_summary && typeof res.result_summary === "object" ? res.result_summary : {};
+                  const answeredDisplay = res.answered_count > 0
+                    ? `${res.answered_count} soal`
+                    : (summary.benar !== undefined || summary.salah !== undefined)
+                      ? `${Number(summary.benar || 0) + Number(summary.salah || 0)}${summary.total_soal ? ` / ${summary.total_soal}` : ""} soal`
+                      : "0 soal";
+                  const scoreMaxSuffix = summary.skor_maks ? ` <small style="color:var(--text-muted); font-weight:600;">/ ${escapeHtml(summary.skor_maks)}</small>` : "";
                   return `
                     <tr>
                       <td>
@@ -783,16 +951,16 @@ function renderResultsTab() {
                       </td>
                       <td>
                         <span class="admin-cell-primary">${escapeHtml(res.title)}</span>
-                        <span class="admin-cell-sub">${escapeHtml(res.target_formation || "-")}</span>
+                        <span class="admin-cell-sub">${escapeHtml(summary.panel ? `${summary.panel}${summary.subcategory ? ` · ${summary.subcategory}` : ""}` : (res.target_formation || "-"))}</span>
                       </td>
                       <td><span class="admin-pill ${st.cls}">${st.text}</span></td>
                       <td>
                         <span class="admin-cell-primary">${formatDate(res.started_at)}</span>
                         <span class="admin-cell-sub">Selesai: ${formatDate(res.submitted_at)}</span>
                       </td>
-                      <td>${res.answered_count ?? 0} soal</td>
-                      <td><strong style="font-size:15px; color: var(--navy-primary);">${res.total_score ?? "-"}</strong></td>
-                      <td>${formatResultSummary(res.result_summary)}</td>
+                      <td>${answeredDisplay}</td>
+                      <td><strong style="font-size:15px; color: var(--navy-primary);">${res.total_score ?? "-"}</strong>${scoreMaxSuffix}</td>
+                      <td>${formatResultSummary(summary)}</td>
                     </tr>
                   `;
                 }).join("")}
@@ -865,10 +1033,11 @@ function openAccountDetailModal(accountId) {
   if (!acc) return;
   const waUrl = formatWaLink(acc.phone);
   const accResults = state.tryoutResults.filter((r) => r.user_id === acc.id);
+  const prog = getParticipantProgress(acc.id);
 
   openModal(`
     <div class="admin-modal-header">
-      <h3>Detail Akun Peserta</h3>
+      <h3>Detail & Progres Peserta</h3>
       <button type="button" class="admin-modal-close" data-close-modal aria-label="Tutup">×</button>
     </div>
 
@@ -882,25 +1051,53 @@ function openAccountDetailModal(accountId) {
       <div class="admin-detail-box" style="grid-column: 1 / -1;"><small>Domisili</small><span>${escapeHtml(acc.domicile || "-")}</span></div>
       <div class="admin-detail-box"><small>Tanggal Daftar</small><span>${formatDate(acc.created_at)}</span></div>
       <div class="admin-detail-box"><small>Login Terakhir</small><span>${formatDate(acc.last_sign_in_at)}</span></div>
-      <div class="admin-detail-box"><small>Riwayat Try Out</small><span>${acc.tryout_count || 0} sesi (Skor terbaik: ${acc.best_score ?? "-"})</span></div>
+      <div class="admin-detail-box"><small>Progres Paket / Try Out</small><span>${prog.uniquePackages} paket dikerjakan · ${prog.totalAttempts} sesi (Terbaik: ${acc.best_score ?? "-"})</span></div>
       <div class="admin-detail-box"><small>Checklist Berkas</small><span>${acc.checklist_done_count || 0} selesai</span></div>
     </div>
 
-    ${accResults.length ? `
+    ${prog.packages.length ? `
       <div style="margin-top:20px;">
-        <h4 style="font-size:14px; font-weight:800; margin-bottom:10px;">Riwayat Mini Try Out Peserta Ini</h4>
+        <h4 style="font-size:14px; font-weight:800; margin-bottom:10px;">Ringkasan Progres per Paket / Modul</h4>
         <div class="admin-table-wrap">
           <table class="admin-table">
-            <thead><tr><th>Paket</th><th>Status</th><th>Skor</th><th>Tanggal</th></tr></thead>
+            <thead><tr><th>Paket / Modul</th><th>Percobaan</th><th>Skor Terbaik</th><th>Terakhir</th><th>Status</th></tr></thead>
             <tbody>
-              ${accResults.map((r) => `
+              ${prog.packages.map((p) => `
                 <tr>
-                  <td>${escapeHtml(r.title)}</td>
-                  <td>${escapeHtml(r.status)}</td>
-                  <td><strong>${r.total_score ?? "-"}</strong></td>
-                  <td>${formatDate(r.started_at)}</td>
+                  <td>
+                    <span class="admin-cell-primary">${escapeHtml(p.title)}</span>
+                    <span class="admin-cell-sub">${escapeHtml(p.panel || p.code)}</span>
+                  </td>
+                  <td>${p.attempts}x</td>
+                  <td><strong>${p.bestScore ?? "-"}${p.maxScore ? ` / ${p.maxScore}` : ""}</strong></td>
+                  <td>${formatDate(p.latestAt)}</td>
+                  <td><span class="admin-pill ${p.passedAny ? "pill-green" : "pill-amber"}">${p.passedAny ? "Lulus PG" : "Perlu Latihan"}</span></td>
                 </tr>
               `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    ` : `<div style="margin-top:20px; padding:14px 16px; background:#F8FAFC; border:1px solid var(--border-subtle); border-radius:var(--radius-sm); font-size:13px; color:var(--text-muted);">Peserta ini belum menyelesaikan paket latihan atau try out.</div>`}
+
+    ${accResults.length ? `
+      <div style="margin-top:20px;">
+        <h4 style="font-size:14px; font-weight:800; margin-bottom:10px;">Riwayat Lengkap Sesi Peserta (${accResults.length})</h4>
+        <div class="admin-table-wrap">
+          <table class="admin-table">
+            <thead><tr><th>Paket</th><th>Skor</th><th>Rincian</th><th>Tanggal</th></tr></thead>
+            <tbody>
+              ${accResults.map((r) => {
+                const s = r.result_summary && typeof r.result_summary === "object" ? r.result_summary : {};
+                return `
+                  <tr>
+                    <td>${escapeHtml(r.title)}</td>
+                    <td><strong>${r.total_score ?? "-"}${s.skor_maks ? `/${escapeHtml(s.skor_maks)}` : ""}</strong></td>
+                    <td>${formatResultSummary(s)}</td>
+                    <td>${formatDate(r.submitted_at || r.started_at)}</td>
+                  </tr>
+                `;
+              }).join("")}
             </tbody>
           </table>
         </div>
@@ -1067,28 +1264,34 @@ function exportAccountsCsv() {
   }
   const headers = [
     "No", "Nama Lengkap", "No WhatsApp", "Email", "Tempat Lahir", "Tanggal Lahir",
-    "Domisili", "Pendidikan", "Jurusan", "Target Formasi", "Jumlah Try Out",
-    "Skor Terbaik", "Checklist Berkas", "Tanggal Daftar"
+    "Domisili", "Pendidikan", "Jurusan", "Target Formasi", "Paket Selesai",
+    "Jumlah Sesi Try Out", "Skor Terbaik", "Detail Progres Paket", "Checklist Berkas", "Tanggal Daftar"
   ];
   const csvCell = (val) => `"${String(val ?? "").replace(/"/g, '""')}"`;
   const lines = [
     headers.map(csvCell).join(","),
-    ...rows.map((a, idx) => [
-      idx + 1,
-      a.full_name,
-      a.phone,
-      a.email,
-      a.birth_place || "",
-      a.birth_date || "",
-      a.domicile || "",
-      a.education_level || "",
-      a.major || "",
-      a.target_formation || "",
-      a.tryout_count || 0,
-      a.best_score ?? "",
-      a.checklist_done_count || 0,
-      formatDate(a.created_at)
-    ].map(csvCell).join(","))
+    ...rows.map((a, idx) => {
+      const prog = getParticipantProgress(a.id);
+      const progSummary = prog.packages.map((p) => `${p.code}: ${p.bestScore ?? "-"}${p.maxScore ? `/${p.maxScore}` : ""} (${p.attempts}x)`).join("; ");
+      return [
+        idx + 1,
+        a.full_name,
+        a.phone,
+        a.email,
+        a.birth_place || "",
+        a.birth_date || "",
+        a.domicile || "",
+        a.education_level || "",
+        a.major || "",
+        a.target_formation || "",
+        prog.uniquePackages,
+        prog.totalAttempts || a.tryout_count || 0,
+        a.best_score ?? "",
+        progSummary,
+        a.checklist_done_count || 0,
+        formatDate(a.created_at)
+      ].map(csvCell).join(",");
+    })
   ];
 
   const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
@@ -1300,6 +1503,12 @@ function initAdminPortal() {
   if (isUnlocked()) {
     unlockAdmin(getUnlockedCode());
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && isUnlocked()) {
+      loadDashboardData({ silent: true });
+    }
+  });
 }
 
 if (document.readyState === "loading") {
