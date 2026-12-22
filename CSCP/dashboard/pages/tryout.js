@@ -11,6 +11,7 @@ import {
   getPackageById,
   getUserHistory,
   saveUserAttempt,
+  syncAttemptToSupabase,
   getOverallUserStats,
   getUserId
 } from "../data/practiceBank.js";
@@ -659,6 +660,9 @@ function renderResultView() {
             ← Kembali ke Menu Latihan
           </button>
         </div>
+        <div id="syncStatusNote" style="margin-top:12px; font-size:12.5px; font-weight:600; color:${result.syncedToServer ? '#15803D' : '#64748B'};">
+          ${result.syncedToServer ? "✓ Progres tersimpan ke server & terlihat oleh admin." : "Menyiapkan sinkronisasi progres ke server..."}
+        </div>
       </div>
 
       <!-- Bagian Pembahasan Soal Lengkap -->
@@ -911,6 +915,26 @@ function initQuizEngine() {
 
       refreshUI();
       window.scrollTo({ top: 0, behavior: "smooth" });
+
+      // Sinkronkan progres ke Supabase agar langsung muncul otomatis di Portal Admin
+      const supaClient = state.userData?.supabase || window._cscpSupabase || null;
+      if (supaClient && saved) {
+        syncAttemptToSupabase(supaClient, userId, saved).then((syncRes) => {
+          const noteEl = document.getElementById("syncStatusNote");
+          if (syncRes?.synced) {
+            if (state.activeAttemptResult?.attemptId === saved.attemptId) {
+              state.activeAttemptResult.syncedToServer = true;
+            }
+            if (noteEl) {
+              noteEl.style.color = "#15803D";
+              noteEl.textContent = "✓ Progres tersimpan ke server & otomatis terlihat di Portal Admin.";
+            }
+          } else if (noteEl) {
+            noteEl.style.color = "#B45309";
+            noteEl.textContent = "Tersimpan di perangkat ini. Progres akan disinkronkan ulang saat Anda kembali online.";
+          }
+        });
+      }
     },
 
     viewHistoryAttempt(attemptId) {
