@@ -638,3 +638,177 @@ export function getOverallUserStats(userId) {
     latestAttempt: history[0]
   };
 }
+
+/**
+ * Sinkronisasi Riwayat Latihan ke Supabase (tabel public.exam_sessions)
+ * Agar progres peserta (Pre Test, Paket 1, Paket 2, Paket 3, dst.) otomatis
+ * tercatat di database dan langsung terlihat pada Portal Administrator.
+ */
+let _isSyncingHistory = false;
+
+function markAttemptSynced(userId, attemptId, sessionId = null) {
+  try {
+    const key = `${STORAGE_PREFIX}${userId}`;
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return;
+    let changed = false;
+    const updated = list.map((item) => {
+      if (item && item.attemptId === attemptId && !item.syncedToServer) {
+        changed = true;
+        return {
+          ...item,
+          syncedToServer: true,
+          ...(sessionId ? { serverSessionId: sessionId } : {})
+        };
+      }
+      return item;
+    });
+    if (changed) {
+      localStorage.setItem(key, JSON.stringify(updated));
+    }
+  } catch (e) {
+    console.warn("Gagal memperbarui status sinkronisasi lokal:", e);
+  }
+}
+
+function buildExamSessionPayload(authUserId, attemptRecord) {
+  const pkg = getPackageById(attemptRecord.packageId);
+  const startedMs = attemptRecord.timestamp
+    ? new Date(attemptRecord.timestamp).getTime() - (Number(attemptRecord.durationTakenSeconds || 0) * 1000)
+    : Date.now();
+  const submittedIso = attemptRecord.timestamp || new Date().toISOString();
+  const startedIso = new Date(Number.isFinite(startedMs) ? startedMs : Date.now()).toISOString();
+
+  return {
+    user_id: authUserId,
+    title: attemptRecord.packageTitle || pkg?.title || attemptRecord.packageId || "Latihan Soal CSCP",
+    status: "evaluated",
+    started_at: startedIso,
+    submitted_at: submittedIso,
+    total_score: Number(attemptRecord.score ?? 0),
+    result_summary: {
+      attempt_id: attemptRecord.attemptId || `att_${Date.now()}`,
+      package_id: attemptRecord.packageId || "",
+      package_code: pkg?.code || attemptRecord.packageId || "",
+      panel: attemptRecord.panel || pkg?.panel || "",
+      subcategory: attemptRecord.subCategory || pkg?.subcategoryTitle || "",
+      benar: Number(attemptRecord.correctCount ?? 0),
+      salah: Number(attemptRecord.wrongCount ?? 0),
+      kosong: Number(attemptRecord.unansweredCount ?? 0),
+      total_soal: Number(attemptRecord.totalQuestions ?? pkg?.totalQuestions ?? 0),
+      skor_maks: Number(attemptRecord.maxScore ?? pkg?.maxScore ?? 75),
+      passing_grade: Number(attemptRecord.passingGrade ?? pkg?.passingGrade ?? 50),
+      status_pg: attemptRecord.isPassed ? "LULUS PG" : "BELUM LULUS",
+      durasi_detik: Number(attemptRecord.durationTakenSeconds ?? 0)
+    }
+  };
+}
+
+export async function syncAttemptToSupabase(supabaseClient, userId, attemptRecord) {
+  if (!supabaseClient || !attemptRecord || !attemptRecord.attemptId) {
+    return { synced: false, reason: "missing_client_or_attempt" };
+  }
+  try {
+    const { data: sessionData, error: sessionErr } = await supabaseClient.auth.getSession();
+    const authUserId = sessionData?.session?.user?.id;
+    if (sessionErr || !authUserId) {
+      return { synced: false, reason: "unauthenticated" };
+    }
+
+    // Cegah duplikasi jika attempt_id sudah ada di exam_sessions
+    const { data: existingRows } = await supabaseClient
+      .from("exam_sessions")
+      .select("id, result_summary")
+      .eq("user_id", authUserId);
+
+    if (Array.isArray(existingRows)) {
+      const dup = existingRows.find((r) => r?.result_summary?.attempt_id === attemptRecord.attemptId);
+      if (dup) {
+        markAttemptSynced(userId, attemptRecord.attemptId, dup.id);
+        return { synced: true, duplicate: true, id: dup.id };
+      }
+    }
+
+    const payload = buildExamSessionPayload(authUserId, attemptRecord);
+    const { data: inserted, error: insertErr } = await supabaseClient
+      .from("exam_sessions")
+      .insert(payload)
+      .select("id")
+      .maybeSingle();
+
+    if (insertErr) {
+      console.warn("Gagal menyinkronkan hasil latihan ke Supabase:", insertErr);
+      return { synced: false, error: insertErr };
+    }
+
+    markAttemptSynced(userId, attemptRecord.attemptId, inserted?.id || null);
+    return { synced: true, id: inserted?.id || null };
+  } catch (e) {
+    console.warn("Exception saat sinkronisasi latihan ke Supabase:", e);
+    return { synced: false, error: e };
+  }
+}
+
+export async function syncLocalHistoryToSupabase(supabaseClient, userId) {
+  if (!supabaseClient || _isSyncingHistory) return { syncedCount: 0 };
+  _isSyncingHistory = true;
+  let syncedCount = 0;
+
+  try {
+    const history = getUserHistory(userId);
+    const unsynced = history.filter((item) => item && item.attemptId && !item.syncedToServer);
+    if (!unsynced.length) return { syncedCount: 0 };
+
+    const { data: sessionData, error: sessionErr } = await supabaseClient.auth.getSession();
+    const authUserId = sessionData?.session?.user?.id;
+    if (sessionErr || !authUserId) return { syncedCount: 0 };
+
+    const { data: existingRows, error: fetchErr } = await supabaseClient
+      .from("exam_sessions")
+      .select("id, result_summary")
+      .eq("user_id", authUserId);
+
+    if (fetchErr) {
+      console.warn("Gagal membaca sesi ujian yang ada:", fetchErr);
+      return { syncedCount: 0 };
+    }
+
+    const existingAttemptIds = new Set(
+      (existingRows || [])
+        .map((r) => r?.result_summary?.attempt_id)
+        .filter(Boolean)
+    );
+
+    const toInsert = [];
+    for (const att of unsynced) {
+      if (existingAttemptIds.has(att.attemptId)) {
+        markAttemptSynced(userId, att.attemptId);
+      } else {
+        toInsert.push({ att, payload: buildExamSessionPayload(authUserId, att) });
+      }
+    }
+
+    if (toInsert.length > 0) {
+      const { error: insertErr } = await supabaseClient
+        .from("exam_sessions")
+        .insert(toInsert.map((x) => x.payload));
+
+      if (insertErr) {
+        console.warn("Gagal mengunggah riwayat latihan lama ke Supabase:", insertErr);
+        return { syncedCount: 0 };
+      }
+
+      toInsert.forEach((x) => markAttemptSynced(userId, x.att.attemptId));
+      syncedCount = toInsert.length;
+    }
+
+    return { syncedCount };
+  } catch (e) {
+    console.warn("Exception saat sinkronisasi massal riwayat latihan:", e);
+    return { syncedCount: 0 };
+  } finally {
+    _isSyncingHistory = false;
+  }
+}
